@@ -66,6 +66,13 @@ pub fn ensure_onnxruntime_runtime() {
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR environment variable not set");
     let profile = build_env::expect_profile(env::var("PROFILE"));
     let profile_dir = build_env::resolve_profile_dir(Path::new(&out_dir), &profile);
+    println!(
+        "cargo:warning=ONNX resolve start: target={target} profile={profile} profile_dir={} destination={} SHERPA_ONNX_PREBUILT={} SHERPA_ONNX_ARCHIVE_DIR={}",
+        profile_dir.display(),
+        destination.display(),
+        env::var("SHERPA_ONNX_PREBUILT").unwrap_or_else(|_| "<unset>".to_string()),
+        env::var("SHERPA_ONNX_ARCHIVE_DIR").unwrap_or_else(|_| "<unset>".to_string())
+    );
     let providers_shared = profile_dir.join("onnxruntime_providers_shared.dll");
     if providers_shared.exists() {
         fs::remove_file(&providers_shared).unwrap_or_else(|error| {
@@ -221,8 +228,17 @@ fn extract_dll_from_archive(
             .map_err(|error| format!("failed to read archive entry path: {error}"))?
             .into_owned();
         if !archive_member_matches(&entry_path, archive_name) {
+            println!(
+                "cargo:warning=ONNX archive member skipped: path={} reason=not the expected member",
+                entry_path.display()
+            );
             continue;
         }
+
+        println!(
+            "cargo:warning=ONNX archive member matched: path={}",
+            entry_path.display()
+        );
 
         if let Some(parent) = output.parent() {
             fs::create_dir_all(parent)
@@ -255,9 +271,27 @@ fn extract_dll_from_archive(
 /// `SHERPA_ONNX_ARCHIVE_DIR`), verifying it before use. Fails closed with a
 /// searched-paths diagnostic when no verified source exists.
 fn resolve_runtime_source(profile_dir: &Path) -> PathBuf {
+    let mut diagnostics: Vec<String> = Vec::new();
     let profile_copy = profile_dir.join(DLL_NAME);
-    if verify_file(&profile_copy, DLL_NAME, DLL_SIZE, DLL_SHA256).is_ok() {
-        return profile_copy;
+    match verify_file(&profile_copy, DLL_NAME, DLL_SIZE, DLL_SHA256) {
+        Ok(()) => {
+            println!(
+                "cargo:warning=ONNX candidate: path={} exists=true size={} sha256=match",
+                profile_copy.display(),
+                fs::metadata(&profile_copy).map(|m| m.len()).unwrap_or(0)
+            );
+            return profile_copy;
+        }
+        Err(error) => {
+            println!(
+                "cargo:warning=ONNX candidate: path={} exists={} size={} sha256={} rejected={error}",
+                profile_copy.display(),
+                profile_copy.exists(),
+                fs::metadata(&profile_copy).map(|m| m.len()).unwrap_or(0),
+                sha256_of(&profile_copy).unwrap_or_else(|| "unreadable".to_string())
+            );
+            diagnostics.push(format!("{} ({error})", profile_copy.display()));
+        }
     }
 
     let prebuilt_root = match env::var("SHERPA_ONNX_PREBUILT") {
@@ -301,12 +335,29 @@ fn resolve_runtime_source(profile_dir: &Path) -> PathBuf {
 
     for candidate in &candidates {
         searched.push(candidate.display().to_string());
-        if verify_file(candidate, DLL_NAME, DLL_SIZE, DLL_SHA256).is_ok() {
-            println!(
-                "cargo:warning=Staged ONNX Runtime from prebuilt cache: {}",
-                candidate.display()
-            );
-            return candidate.clone();
+        match verify_file(candidate, DLL_NAME, DLL_SIZE, DLL_SHA256) {
+            Ok(()) => {
+                println!(
+                    "cargo:warning=ONNX candidate: path={} exists=true size={} sha256=match",
+                    candidate.display(),
+                    fs::metadata(candidate).map(|m| m.len()).unwrap_or(0)
+                );
+                println!(
+                    "cargo:warning=Staged ONNX Runtime from prebuilt cache: {}",
+                    candidate.display()
+                );
+                return candidate.clone();
+            }
+            Err(error) => {
+                println!(
+                    "cargo:warning=ONNX candidate: path={} exists={} size={} sha256={} rejected={error}",
+                    candidate.display(),
+                    candidate.exists(),
+                    fs::metadata(candidate).map(|m| m.len()).unwrap_or(0),
+                    sha256_of(candidate).unwrap_or_else(|| "unreadable".to_string())
+                );
+                diagnostics.push(format!("{} ({error})", candidate.display()));
+            }
         }
     }
 
@@ -327,24 +378,57 @@ fn resolve_runtime_source(profile_dir: &Path) -> PathBuf {
     let extracted = profile_dir.join(format!(".onnxruntime-archive-{}.dll", process::id()));
     for (archive_path, archive_name) in archive_candidates.iter().zip(archives.iter()) {
         searched.push(archive_path.display().to_string());
+        println!(
+            "cargo:warning=ONNX archive candidate: path={} archive_name={archive_name} exists={} size={}",
+            archive_path.display(),
+            archive_path.is_file(),
+            fs::metadata(archive_path).map(|m| m.len()).unwrap_or(0)
+        );
         if !archive_path.is_file() {
+            diagnostics.push(format!("{} (archive file not found)", archive_path.display()));
             continue;
         }
         match extract_dll_from_archive(archive_path, archive_name, &extracted) {
             Ok(()) => {
-                if verify_file(&extracted, DLL_NAME, DLL_SIZE, DLL_SHA256).is_ok() {
-                    println!(
-                        "cargo:warning=Staged ONNX Runtime from archive: {}",
-                        extracted.display()
-                    );
-                    return extracted;
+                match verify_file(&extracted, DLL_NAME, DLL_SIZE, DLL_SHA256) {
+                    Ok(()) => {
+                        println!(
+                            "cargo:warning=ONNX archive extracted: archive={} member={}/lib/{DLL_NAME} output={} size={} sha256=match",
+                            archive_path.display(),
+                            archive_name,
+                            extracted.display(),
+                            fs::metadata(&extracted).map(|m| m.len()).unwrap_or(0)
+                        );
+                        println!(
+                            "cargo:warning=Staged ONNX Runtime from archive: {}",
+                            extracted.display()
+                        );
+                        return extracted;
+                    }
+                    Err(error) => {
+                        println!(
+                            "cargo:warning=ONNX archive extracted but rejected: output={} size={} sha256={} rejected={error}",
+                            extracted.display(),
+                            fs::metadata(&extracted).map(|m| m.len()).unwrap_or(0),
+                            sha256_of(&extracted).unwrap_or_else(|| "unreadable".to_string())
+                        );
+                        diagnostics.push(format!(
+                            "{} (extracted DLL failed verification: {error})",
+                            extracted.display()
+                        ));
+                        searched.push(format!(
+                            "{} (extracted DLL failed verification)",
+                            extracted.display()
+                        ));
+                    }
                 }
-                searched.push(format!(
-                    "{} (extracted DLL failed verification)",
-                    extracted.display()
-                ));
             }
             Err(error) => {
+                println!(
+                    "cargo:warning=ONNX archive extraction failed: archive={} error={error}",
+                    archive_path.display()
+                );
+                diagnostics.push(format!("{} ({error})", archive_path.display()));
                 println!(
                     "cargo:warning=Skipping unusable ONNX Runtime archive {}: {error}",
                     archive_path.display()
@@ -356,8 +440,9 @@ fn resolve_runtime_source(profile_dir: &Path) -> PathBuf {
     panic!(
         "Failed to stage bundled ONNX Runtime: no verified onnxruntime.dll source found. \
          Searched: {}. If SHERPA_ONNX_PREBUILT is set, point it at a sherpa-onnx prebuilt \
-         cache root containing a valid onnxruntime.dll.",
-        searched.join(", ")
+         cache root containing a valid onnxruntime.dll. Rejected: {}",
+        searched.join(", "),
+        diagnostics.join("; ")
     );
 }
 
@@ -456,6 +541,36 @@ fn verify_staged_runtime(destination: &Path) -> Result<(), String> {
     }
 
     verify_file(&destination.join(DLL_NAME), DLL_NAME, DLL_SIZE, DLL_SHA256)
+}
+
+/// Diagnostic summary of a candidate path: existence and byte size.
+fn describe_candidate(path: &Path) -> String {
+    match fs::metadata(path) {
+        Ok(metadata) => format!(
+            "path={} exists=true size={}",
+            path.display(),
+            metadata.len()
+        ),
+        Err(error) => format!(
+            "path={} exists=false size=- ({error})",
+            path.display()
+        ),
+    }
+}
+
+/// Diagnostic SHA-256 of a file, or `None` when it cannot be read.
+fn sha256_of(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Some(format!("{:x}", hasher.finalize()))
 }
 
 fn verify_file(
