@@ -797,6 +797,64 @@ jobs:
           projectPath: frontend
           args: --target x86_64-pc-windows-msvc ${{ steps.build-profile.outputs.args }} ${{ steps.windows-portability.outputs.args }}
 
+      - name: Log ONNX runtime state after build
+        if: always()
+        shell: pwsh
+        run: |
+          # Log-only, best-effort post-build diagnostic. Never fails the job on
+          # missing paths or hashing errors; no env exports, no file changes.
+          Write-Host "=== ONNX runtime state after build ==="
+          Write-Host "GITHUB_RUN_ID=$env:GITHUB_RUN_ID"
+
+          function Show-DirState {
+            param([string]$Label, [string]$Path)
+            Write-Host "--- $Label : $Path ---"
+            if (-not (Test-Path -LiteralPath $Path)) {
+              Write-Host "  MISSING"
+              return
+            }
+            Write-Host "  EXISTS"
+            try {
+              Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                Write-Host "  TREE: $($_.FullName)"
+              }
+            } catch {
+              Write-Host "  TREE_ERROR: $($_.Exception.Message)"
+            }
+            $files = @(Get-ChildItem -LiteralPath $Path -Recurse -Force -File -ErrorAction SilentlyContinue | Where-Object {
+              $_.Name -match '\.(dll|bz2|zip|gz|tar|xz|tgz)$' -or $_.Name -like '*onnxruntime*'
+            })
+            foreach ($f in $files) {
+              try {
+                $hash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+              } catch {
+                $hash = "HASH_ERROR: $($_.Exception.Message)"
+              }
+              Write-Host "  FILE: $($f.FullName) Length=$($f.Length) SHA256=$hash"
+            }
+          }
+
+          Show-DirState -Label "Prebuilt dir" -Path "target/sherpa-onnx-prebuilt"
+          Show-DirState -Label "Staged binaries dir" -Path "frontend/src-tauri/binaries/onnxruntime"
+
+          foreach ($profileDir in @("frontend/src-tauri/target/release", "target/release")) {
+            Write-Host "--- Profile onnxruntime DLLs: $profileDir ---"
+            if (-not (Test-Path -LiteralPath $profileDir)) {
+              Write-Host "  MISSING"
+              continue
+            }
+            $dlls = @(Get-ChildItem -LiteralPath $profileDir -Recurse -Force -File -Filter "*onnxruntime*.dll" -ErrorAction SilentlyContinue)
+            Write-Host "  DLL count: $($dlls.Count)"
+            foreach ($dll in $dlls) {
+              try {
+                $hash = (Get-FileHash -LiteralPath $dll.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+              } catch {
+                $hash = "HASH_ERROR: $($_.Exception.Message)"
+              }
+              Write-Host "  DLL: $($dll.FullName) Length=$($dll.Length) SHA256=$hash"
+            }
+          }
+
       - name: Verify Windows DLL linking
         shell: pwsh
         run: pwsh -File ./.github/verify-windows-dlls.ps1
