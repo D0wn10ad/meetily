@@ -67,11 +67,13 @@ pub fn ensure_onnxruntime_runtime() {
     let profile = build_env::expect_profile(env::var("PROFILE"));
     let profile_dir = build_env::resolve_profile_dir(Path::new(&out_dir), &profile);
     println!(
-        "cargo:warning=ONNX resolve start: target={target} profile={profile} profile_dir={} destination={} SHERPA_ONNX_PREBUILT={} SHERPA_ONNX_ARCHIVE_DIR={}",
+        "cargo:warning=ONNX resolve start: target={target} profile={profile} profile_dir={} destination={} SHERPA_ONNX_PREBUILT={} SHERPA_ONNX_ARCHIVE_DIR={} expected_size={} expected_sha256={}",
         profile_dir.display(),
         destination.display(),
         env::var("SHERPA_ONNX_PREBUILT").unwrap_or_else(|_| "<unset>".to_string()),
-        env::var("SHERPA_ONNX_ARCHIVE_DIR").unwrap_or_else(|_| "<unset>".to_string())
+        env::var("SHERPA_ONNX_ARCHIVE_DIR").unwrap_or_else(|_| "<unset>".to_string()),
+        DLL_SIZE,
+        DLL_SHA256
     );
     let providers_shared = profile_dir.join("onnxruntime_providers_shared.dll");
     if providers_shared.exists() {
@@ -87,11 +89,21 @@ pub fn ensure_onnxruntime_runtime() {
         );
     }
 
+    let staged_dll = destination.join(DLL_NAME);
+    println!(
+        "cargo:warning=Staged ONNX Runtime check: path={} exists={} size={} sha256={}",
+        staged_dll.display(),
+        staged_dll.exists(),
+        fs::metadata(&staged_dll).map(|m| m.len()).unwrap_or(0),
+        sha256_of(&staged_dll).unwrap_or_else(|| "unreadable".to_string())
+    );
+
     match verify_staged_runtime(&destination) {
         Ok(()) => {
             println!(
-                "cargo:warning=Using verified bundled ONNX Runtime from {}",
-                destination.display()
+                "cargo:warning=Using verified bundled ONNX Runtime from {} size={} sha256=match",
+                destination.display(),
+                fs::metadata(&staged_dll).map(|m| m.len()).unwrap_or(0)
             );
             return;
         }

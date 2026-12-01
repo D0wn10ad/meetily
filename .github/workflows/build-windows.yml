@@ -712,11 +712,13 @@ jobs:
           # from a previous run. sherpa-onnx-sys 1.13.8's build.rs early-returns on
           # `if lib_dir.is_dir() { return Ok(...) }`, so it never re-downloads or
           # re-extracts the pinned archive and never stages runtime DLLs into the
-          # cargo profile dir. Invalidate the prebuilt dir to force re-download,
-          # re-extract and staging. Removing the staged binaries/onnxruntime dir
-          # keeps the app build script re-running via rerun-if-changed plus
-          # rerun-if-env-changed=GITHUB_RUN_ID. Do NOT export SHERPA_ONNX_LIB_DIR:
-          # an override pinned to an older release would link/stage the wrong DLL.
+          # cargo profile dir. Invalidate ONLY the prebuilt dir to force
+          # re-download and re-extract. The staged binaries/onnxruntime dir is
+          # PRESERVED: it is a hash-verified source restored by the
+          # Windows-onnxruntime-* cache and is the build script's first
+          # early-return path (verify_staged_runtime). Do NOT export
+          # SHERPA_ONNX_LIB_DIR: an override pinned to an older release would
+          # link/stage the wrong DLL.
 
           # --- Pre-delete diagnostics (deterministic, best-effort) ---
           $prebuilt = "target/sherpa-onnx-prebuilt"
@@ -752,14 +754,44 @@ jobs:
             Write-Host "--- No staged dir to list ---"
           }
 
+          # --- Pre-flight decision (best-effort; never fails the step) ---
+          $tripleProfile = "target/x86_64-pc-windows-msvc/release"
+          $tripleDll = Join-Path $tripleProfile "onnxruntime.dll"
+          $stagedDll = "frontend/src-tauri/binaries/onnxruntime/onnxruntime.dll"
+          Write-Host "=== ONNX pre-flight decision ==="
+          Write-Host "GITHUB_RUN_ID=$env:GITHUB_RUN_ID"
+          Write-Host "Triple profile dir: $tripleProfile exists=$(Test-Path -LiteralPath $tripleProfile)"
+          if (Test-Path -LiteralPath $tripleDll -PathType Leaf) {
+            try {
+              $item = Get-Item -LiteralPath $tripleDll -ErrorAction Stop
+              $hash = (Get-FileHash -LiteralPath $tripleDll -Algorithm SHA256 -ErrorAction Stop).Hash
+              Write-Host "Triple profile onnxruntime.dll: EXISTS size=$($item.Length) SHA256=$hash"
+            } catch {
+              Write-Host "Triple profile onnxruntime.dll: EXISTS size=unknown SHA256=HASH_ERROR: $($_.Exception.Message)"
+            }
+          } else {
+            Write-Host "Triple profile onnxruntime.dll: MISSING"
+          }
+          if (Test-Path -LiteralPath $stagedDll -PathType Leaf) {
+            try {
+              $item = Get-Item -LiteralPath $stagedDll -ErrorAction Stop
+              $hash = (Get-FileHash -LiteralPath $stagedDll -Algorithm SHA256 -ErrorAction Stop).Hash
+              Write-Host "Staged onnxruntime.dll: EXISTS size=$($item.Length) SHA256=$hash"
+            } catch {
+              Write-Host "Staged onnxruntime.dll: EXISTS size=unknown SHA256=HASH_ERROR: $($_.Exception.Message)"
+            }
+          } else {
+            Write-Host "Staged onnxruntime.dll: MISSING"
+          }
+          Write-Host "Keeping staged dir (verified source); invalidating prebuilt dir only"
+
           # --- Invalidate stale cache state ---
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue target/sherpa-onnx-prebuilt
-          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue frontend/src-tauri/binaries/onnxruntime
 
           # --- Post-delete diagnostics ---
           Write-Host "=== ONNX post-delete state (GITHUB_RUN_ID=$env:GITHUB_RUN_ID) ==="
           Write-Host "Prebuilt dir after delete: $(if (Test-Path -LiteralPath $prebuilt) { 'PRESENT' } else { 'ABSENT' })"
-          Write-Host "Staged dir after delete: $(if (Test-Path -LiteralPath $staged) { 'PRESENT' } else { 'ABSENT' })"
+          Write-Host "Staged dir preserved: $(if (Test-Path -LiteralPath $staged) { 'PRESENT' } else { 'ABSENT' })"
 
       # sherpa-onnx prebuilt libs are fetched by sherpa-onnx-sys's own build
       # script, pinned to v1.13.8 via Cargo.toml/Cargo.lock. The step above
@@ -805,6 +837,7 @@ jobs:
           # missing paths or hashing errors; no env exports, no file changes.
           Write-Host "=== ONNX runtime state after build ==="
           Write-Host "GITHUB_RUN_ID=$env:GITHUB_RUN_ID"
+          Write-Host "Build script ONNX source candidates are logged with prefix 'ONNX candidate:' / 'Using verified bundled ONNX Runtime' / 'Staged ONNX Runtime from'"
 
           function Show-DirState {
             param([string]$Label, [string]$Path)
@@ -837,7 +870,7 @@ jobs:
           Show-DirState -Label "Prebuilt dir" -Path "target/sherpa-onnx-prebuilt"
           Show-DirState -Label "Staged binaries dir" -Path "frontend/src-tauri/binaries/onnxruntime"
 
-          foreach ($profileDir in @("frontend/src-tauri/target/release", "target/release")) {
+          foreach ($profileDir in @("target/x86_64-pc-windows-msvc/release", "frontend/src-tauri/target/release", "target/release")) {
             Write-Host "--- Profile onnxruntime DLLs: $profileDir ---"
             if (-not (Test-Path -LiteralPath $profileDir)) {
               Write-Host "  MISSING"
