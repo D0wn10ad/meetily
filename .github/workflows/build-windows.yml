@@ -698,106 +698,61 @@ jobs:
         with:
           path: frontend/src-tauri/binaries/ffmpeg-*.exe
           key: ${{ runner.os }}-ffmpeg-${{ hashFiles('frontend/src-tauri/build.rs', 'frontend/src-tauri/build/ffmpeg.rs') }}
-      - name: Cache Windows ONNX Runtime
-        uses: actions/cache@v4
-        with:
-          path: frontend/src-tauri/binaries/onnxruntime
-          key: ${{ runner.os }}-onnxruntime-x86_64-pc-windows-msvc-sherpa1.13.8-ort1.28.2-${{ hashFiles('frontend/src-tauri/build/onnxruntime.rs', 'Cargo.lock') }}
-
-
-      - name: Force ONNX Runtime re-staging on cache hits
+      - name: Stage verified ONNX Runtime from pinned sherpa-onnx release
         shell: pwsh
         run: |
-          # rust-cache can restore a stale target/sherpa-onnx-prebuilt/<archive>/lib/
-          # from a previous run. sherpa-onnx-sys 1.13.8's build.rs early-returns on
-          # `if lib_dir.is_dir() { return Ok(...) }`, so it never re-downloads or
-          # re-extracts the pinned archive and never stages runtime DLLs into the
-          # cargo profile dir. Invalidate ONLY the prebuilt dir to force
-          # re-download and re-extract. The staged binaries/onnxruntime dir is
-          # PRESERVED: it is a hash-verified source restored by the
-          # Windows-onnxruntime-* cache and is the build script's first
-          # early-return path (verify_staged_runtime). Do NOT export
-          # SHERPA_ONNX_LIB_DIR: an override pinned to an older release would
-          # link/stage the wrong DLL.
+          $ErrorActionPreference = "Stop"
+          $url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-win-x64-shared-MT-Release-lib.tar.bz2"
+          $expectedSize = 17799168
+          $expectedSha  = "7f66f939a881baf4f46a2216496798edf4a1429878b646d12674aa62f27d8a25"
+          $prebuiltRoot = "target/sherpa-onnx-prebuilt"
+          $archive      = Join-Path $env:RUNNER_TEMP "sherpa-onnx-win-x64-shared-MT-Release-lib.tar.bz2"
+          $destDir      = "frontend/src-tauri/binaries/onnxruntime"
+          $dest         = Join-Path $destDir "onnxruntime.dll"
 
-          # --- Pre-delete diagnostics (deterministic, best-effort) ---
-          $prebuilt = "target/sherpa-onnx-prebuilt"
-          $staged = "frontend/src-tauri/binaries/onnxruntime"
-          Write-Host "=== ONNX pre-flight state ==="
+          Write-Host "=== ONNX fresh stage ==="
           Write-Host "GITHUB_RUN_ID=$env:GITHUB_RUN_ID"
-          Write-Host "Prebuilt dir exists: $(Test-Path -LiteralPath $prebuilt)"
-          if (Test-Path -LiteralPath $prebuilt) {
-            Write-Host "--- Recursive contents of $prebuilt ---"
-            Get-ChildItem -LiteralPath $prebuilt -Recurse -Force | ForEach-Object {
-              Write-Host "  $($_.FullName)"
-            }
-            $dlls = @(Get-ChildItem -LiteralPath $prebuilt -Recurse -Force -File -Filter "onnxruntime.dll" -ErrorAction SilentlyContinue)
-            Write-Host "onnxruntime.dll count under $prebuilt : $($dlls.Count)"
-            foreach ($dll in $dlls) {
-              try {
-                $hash = (Get-FileHash -LiteralPath $dll.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
-              } catch {
-                $hash = "HASH_ERROR: $($_.Exception.Message)"
-              }
-              Write-Host "  DLL: $($dll.FullName) Length=$($dll.Length) SHA256=$hash"
-            }
-          } else {
-            Write-Host "--- No prebuilt dir to list ---"
-          }
-          Write-Host "Staged dir exists: $(Test-Path -LiteralPath $staged)"
-          if (Test-Path -LiteralPath $staged) {
-            Write-Host "--- Recursive contents of $staged ---"
-            Get-ChildItem -LiteralPath $staged -Recurse -Force | ForEach-Object {
-              Write-Host "  $($_.FullName)"
-            }
-          } else {
-            Write-Host "--- No staged dir to list ---"
-          }
+          Write-Host "URL=$url"
 
-          # --- Pre-flight decision (best-effort; never fails the step) ---
-          $tripleProfile = "target/x86_64-pc-windows-msvc/release"
-          $tripleDll = Join-Path $tripleProfile "onnxruntime.dll"
-          $stagedDll = "frontend/src-tauri/binaries/onnxruntime/onnxruntime.dll"
-          Write-Host "=== ONNX pre-flight decision ==="
-          Write-Host "GITHUB_RUN_ID=$env:GITHUB_RUN_ID"
-          Write-Host "Triple profile dir: $tripleProfile exists=$(Test-Path -LiteralPath $tripleProfile)"
-          if (Test-Path -LiteralPath $tripleDll -PathType Leaf) {
-            try {
-              $item = Get-Item -LiteralPath $tripleDll -ErrorAction Stop
-              $hash = (Get-FileHash -LiteralPath $tripleDll -Algorithm SHA256 -ErrorAction Stop).Hash
-              Write-Host "Triple profile onnxruntime.dll: EXISTS size=$($item.Length) SHA256=$hash"
-            } catch {
-              Write-Host "Triple profile onnxruntime.dll: EXISTS size=unknown SHA256=HASH_ERROR: $($_.Exception.Message)"
-            }
-          } else {
-            Write-Host "Triple profile onnxruntime.dll: MISSING"
-          }
-          if (Test-Path -LiteralPath $stagedDll -PathType Leaf) {
-            try {
-              $item = Get-Item -LiteralPath $stagedDll -ErrorAction Stop
-              $hash = (Get-FileHash -LiteralPath $stagedDll -Algorithm SHA256 -ErrorAction Stop).Hash
-              Write-Host "Staged onnxruntime.dll: EXISTS size=$($item.Length) SHA256=$hash"
-            } catch {
-              Write-Host "Staged onnxruntime.dll: EXISTS size=unknown SHA256=HASH_ERROR: $($_.Exception.Message)"
-            }
-          } else {
-            Write-Host "Staged onnxruntime.dll: MISSING"
-          }
-          Write-Host "Keeping staged dir (verified source); invalidating prebuilt dir only"
+          # Clear any stale/partial extraction so sherpa-onnx-sys and the app build script cannot
+          # early-return on an empty-but-present lib/ directory.
+          if (Test-Path $prebuiltRoot) { Remove-Item -Recurse -Force $prebuiltRoot }
+          New-Item -ItemType Directory -Force -Path $prebuiltRoot | Out-Null
+          New-Item -ItemType Directory -Force -Path $destDir | Out-Null
 
-          # --- Invalidate stale cache state ---
-          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue target/sherpa-onnx-prebuilt
+          curl.exe -L --fail --retry 3 --retry-delay 5 -o $archive $url
+          if ($LASTEXITCODE -ne 0) { throw "Download failed with exit code $LASTEXITCODE" }
+          Write-Host ("Downloaded archive: " + $archive + " size=" + (Get-Item $archive).Length)
 
-          # --- Post-delete diagnostics ---
-          Write-Host "=== ONNX post-delete state (GITHUB_RUN_ID=$env:GITHUB_RUN_ID) ==="
-          Write-Host "Prebuilt dir after delete: $(if (Test-Path -LiteralPath $prebuilt) { 'PRESENT' } else { 'ABSENT' })"
-          Write-Host "Staged dir preserved: $(if (Test-Path -LiteralPath $staged) { 'PRESENT' } else { 'ABSENT' })"
+          # Extract the whole archive into the prebuilt root so it lays out exactly as
+          # sherpa-onnx-sys expects: <prebuiltRoot>/<archive-stem>/lib/...
+          tar.exe -xjf $archive -C $prebuiltRoot
+          if ($LASTEXITCODE -ne 0) { throw "Extraction failed with exit code $LASTEXITCODE" }
 
-      # sherpa-onnx prebuilt libs are fetched by sherpa-onnx-sys's own build
-      # script, pinned to v1.13.8 via Cargo.toml/Cargo.lock. The step above
-      # invalidates target/sherpa-onnx-prebuilt so that build script cannot
-      # early-return on a stale extracted lib/ dir; it re-downloads and
-      # re-extracts the pinned archive and stages the runtime DLLs again.
+          Write-Host "--- Extracted tree (lib) ---"
+          Get-ChildItem -Path $prebuiltRoot -Recurse -Filter *.dll -ErrorAction SilentlyContinue |
+            ForEach-Object { Write-Host ("FOUND: " + $_.FullName + " Length=" + $_.Length) }
+
+          $source = Get-ChildItem -Path $prebuiltRoot -Recurse -Filter onnxruntime.dll -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if (-not $source) { throw "onnxruntime.dll not found in extracted archive under $prebuiltRoot" }
+
+          Copy-Item -Force $source.FullName $dest
+          $len = (Get-Item $dest).Length
+          $sha = (Get-FileHash -Algorithm SHA256 -Path $dest).Hash.ToLower()
+          Write-Host ("Staged ONNX Runtime: " + $dest)
+          Write-Host ("Size=" + $len)
+          Write-Host ("SHA256=" + $sha)
+
+          if ($len -ne $expectedSize) { throw "Size mismatch: expected $expectedSize got $len" }
+          if ($sha -ne $expectedSha) { throw "SHA256 mismatch: expected $expectedSha got $sha" }
+          Write-Host ("PASS: verified ONNX Runtime staged at " + $dest)
+
+      # sherpa-onnx prebuilt libs are fetched fresh by the step above from the
+      # pinned v1.13.8 release archive. It re-downloads and re-extracts into
+      # target/sherpa-onnx-prebuilt so sherpa-onnx-sys's build script cannot
+      # early-return on a stale extracted lib/ dir, and it pre-stages a
+      # hash-verified onnxruntime.dll into frontend/src-tauri/binaries/onnxruntime.
       # Do NOT export SHERPA_ONNX_LIB_DIR here: an override pinned to an older
       # release would link and stage the wrong onnxruntime.dll.
 
